@@ -459,6 +459,23 @@ extern unsigned long lastMusicUpdate;        ///< 上次收到音量数据的时
 extern bool          inMusicMode;            ///< 当前是否处于音乐可视化模式
 extern String        previousModeBeforeMusic; ///< 进入音乐模式前的模式名称
 
+// --- 音乐亮度（music1，/music1 接口） ---
+extern int           music1Volume;            ///< 当前接收到的音量值（0-100）
+extern unsigned long lastMusic1Update;        ///< 上次收到音量数据的时间戳
+extern bool          inMusic1Mode;            ///< 当前是否处于音乐亮度模式
+extern String        previousModeBeforeMusic1; ///< 进入音乐亮度模式前的模式名称
+
+// --- 音乐模式色标（music 效果：音量 % → 颜色，网页「灯带设置」里逐档可调） ---
+#define MUSIC_RAMP_STOPS 6              ///< 色标档位数（音量 0/20/40/60/80/100%）
+extern uint8_t       musicRampPct[MUSIC_RAMP_STOPS];     ///< 各档位对应的音量百分比（固定值）
+extern CRGB          musicRampColor[MUSIC_RAMP_STOPS];   ///< 各档位颜色（网页显示 / 随机重置用）
+extern CHSV          musicRampHSV[MUSIC_RAMP_STOPS];     ///< 各档位颜色（HSV，插值用）
+extern bool          musicRampCustom;  ///< 是否被用户改过（false = 仍是内置默认色标）
+extern CRGB          musicBaseColor;   ///< 音乐模式底色（整条灯带垫的一层暗色，黑色 = 不加）
+void musicRampReset();                                   ///< 恢复内置默认色标
+void musicRampSet(uint8_t i, const CRGB& c);             ///< 设置第 i 档颜色（同时更新 HSV）
+CRGB musicRampColorAt(float volume);                     ///< 取音量 volume(0-100) 对应的颜色
+
 // --- WiFi / MQTT ---
 extern WiFiConfig    wifiConfig;     ///< 当前生效的 WiFi 配置（多网络列表中 active 那一条的镜像）
 extern WiFiList      wifiList;       ///< 已保存的多组 WiFi 网络（从 EEPROM 加载）
@@ -489,6 +506,7 @@ extern char          mqttLastMsg[MQTT_LAST_MSG_LEN]; ///< 最近一次收到的 
 extern uint32_t      mqttMsgCount;     ///< 累计收到的 MQTT 消息条数（0 = 从未收到）
 extern uint32_t      mqttLastMsgAt;    ///< 上次收到 MQTT 消息的 millis()（网页算接收时间）
 extern String        otaPendingUrl;    ///< 待执行的 OTA 升级链接（非空时 loop 执行升级）
+extern unsigned long fwRebootAt;       ///< 文件升级完成后延时重启的时刻（0 = 无需重启）
 extern int           wifiRetryIdx;     ///< 断网轮询时"正在尝试"的网络下标（-1 = 未在尝试）
 extern uint8_t       wifiFailCount[MAX_WIFI_NETS]; ///< 每条网络"连续连接失败"计数（仅 RAM，不落盘）
 
@@ -556,6 +574,7 @@ void apForceWindowStart();    ///< 开始"上电强制开 AP"计时（setup 开�
 bool apForceWindowActive();   ///< 当前是否还在"上电强制开 AP"窗口内
 unsigned long apForceWindowRemainMs(); ///< 强制开 AP 窗口剩余毫秒（0 = 已结束）
 void notifyStateChanged();    ///< 状态变化通知：stateVersion++ 并触发 SSE 推送
+void fwUploadTick();          ///< 文件升级上传看门狗（loop 中调用）
 
 // --- effects.ino 中的灯效函数 ---
 void rainbow();
@@ -572,6 +591,7 @@ void rainbowString();
 void heartbeatPulse();
 void ICACHE_FLASH_ATTR fireworkExplosion();  // 存 Flash 节省 IRAM
 void musicVisualization();
+void musicBrightness();
 void showBatteryLevel();
 
 // --- ir_control.ino 中的函数 ---

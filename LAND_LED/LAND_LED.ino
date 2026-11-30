@@ -68,6 +68,24 @@ unsigned long lastMusicUpdate        = 0;
 bool          inMusicMode            = false;
 String        previousModeBeforeMusic = "";
 
+// --- 音乐模式色标（网页「灯带设置 → 音乐模式颜色」里逐档可调） ---
+// music 效果会随音量整体变色：默认是一段彩虹渐变（低音蓝紫 → 中音青绿 → 高音橙红）。
+// 这里把音量轴切成 6 个档位，每个档位一个颜色；两个档位之间的音量按 HSV 插值，
+// 网页上就是「0% 20% 40% 60% 80% 100%」六个色块，改哪个档位就影响哪一段。
+uint8_t musicRampPct[MUSIC_RAMP_STOPS] = { 0, 20, 40, 60, 80, 100 };
+CRGB    musicRampColor[MUSIC_RAMP_STOPS];   // 由 musicRampReset() 初始化
+CHSV    musicRampHSV[MUSIC_RAMP_STOPS];
+bool    musicRampCustom = false;            // 用户是否改过色标
+// 底色：整条灯带垫的一层暗色，音量很低时不至于直接全黑（黑色 = 不加底色）。
+// 默认给一个偏暗的白，暗环境下不刺眼；颜色值本身就是亮度，越暗越不明显。
+CRGB    musicBaseColor  = CRGB(48, 48, 48);
+
+// --- 音乐亮度（music1：整条灯带亮度随 /music1 传来的音量变化） ---
+int           music1Volume            = 0;
+unsigned long lastMusic1Update        = 0;
+bool          inMusic1Mode            = false;
+String        previousModeBeforeMusic1 = "off";
+
 // --- WiFi / MQTT ---
 WiFiConfig    wifiConfig;                 ///< 当前生效网络（wifiList 中 active 项的镜像）
 WiFiList      wifiList;                   ///< 已保存的多组 WiFi 网络
@@ -90,6 +108,7 @@ int           wifiRetryIdx     = -1;      ///< 断网轮询"正在尝试"的网�
 // --- OTA 升级 ---
 String        otaPendingUrl    = "";      ///< 待执行的升级链接；非空时 loop() 会执行升级
 volatile int  otaProgress      = -1;      ///< OTA 进度：-1空闲 -2失败 0~99下载中 100写入Flash（/otastatus 返回）
+unsigned long fwRebootAt       = 0;       ///< 文件升级完成后延时重启的时刻（0 = 无需重启）
 
 // --- Web 服务器 ---
 AsyncWebServer server(80);
@@ -143,6 +162,12 @@ body.sk0{--k:#000;--y:#FFE600;--p:#FF4D8D;--c:#00D9FF;--o:#FF7A00;--cr:#FFF3D6;-
 /* ---- OTA 进度条 ---- */
 .opwrap{height:10px;border-radius:6px;background:rgba(128,128,128,.28);overflow:hidden;margin:8px 0 2px}
 .opbar{height:100%;width:0;background:linear-gradient(90deg,#FFE600,#FF9A00,#FF4D8D);border-radius:6px;transition:width .4s ease}
+/* ---- 文件升级（拖入 / 选择 .bin）---- */
+.fdrop{margin:2px 0 0;padding:18px 12px;border-radius:13px;border:2px dashed rgba(128,128,128,.55);background:rgba(128,128,128,.08);text-align:center;cursor:pointer;transition:border-color .18s,background .18s,transform .18s}
+.fdrop:hover,.fdrop.over{border-color:currentColor;background:rgba(128,128,128,.18)}
+.fdrop.over{transform:scale(1.01)}
+.fdrop .fn{font-size:13px;font-weight:750;line-height:1.4;word-break:break-all}
+.fdrop .fh{font-size:11px;opacity:.6;margin-top:3px}
 </style>
 </head>
 <body>
@@ -263,6 +288,23 @@ document.body.setAttribute('data-skin',_n);document.body.classList.add('sk'+_n);
   <div class="row"><input type="number" id="ledCount" min="1" max="200" value="60" style="width:96px"><span style="font-size:11px">颗 (1-200)</span>
   <button class="btn g p" id="saveLedCount">💾 保存</button></div>
   <div class="cs" id="ledCountStatus"></div>
+  <div data-sk="0 1" class="st">🎵 音乐模式颜色</div>
+  <div data-sk="4" class="st">■ MUSIC COLOR</div>
+  <div data-sk="3" class="st">Music Color</div>
+  <div data-sk="2" class="st">MUSIC COLOR</div>
+  <div class="row" style="gap:6px">
+  <div style="flex:1 1 0;display:flex;flex-direction:column;align-items:center;gap:3px;min-width:0"><span style="font-size:10px;opacity:.72">0%</span><input type="color" id="musicStop0" value="#0000FF" style="width:100%;height:26px;min-width:0"></div>
+  <div style="flex:1 1 0;display:flex;flex-direction:column;align-items:center;gap:3px;min-width:0"><span style="font-size:10px;opacity:.72">20%</span><input type="color" id="musicStop1" value="#2B00D4" style="width:100%;height:26px;min-width:0"></div>
+  <div style="flex:1 1 0;display:flex;flex-direction:column;align-items:center;gap:3px;min-width:0"><span style="font-size:10px;opacity:.72">40%</span><input type="color" id="musicStop2" value="#5500AB" style="width:100%;height:26px;min-width:0"></div>
+  <div style="flex:1 1 0;display:flex;flex-direction:column;align-items:center;gap:3px;min-width:0"><span style="font-size:10px;opacity:.72">60%</span><input type="color" id="musicStop3" value="#00AB55" style="width:100%;height:26px;min-width:0"></div>
+  <div style="flex:1 1 0;display:flex;flex-direction:column;align-items:center;gap:3px;min-width:0"><span style="font-size:10px;opacity:.72">80%</span><input type="color" id="musicStop4" value="#ABAA00" style="width:100%;height:26px;min-width:0"></div>
+  <div style="flex:1 1 0;display:flex;flex-direction:column;align-items:center;gap:3px;min-width:0"><span style="font-size:10px;opacity:.72">100%</span><input type="color" id="musicStop5" value="#FF0000" style="width:100%;height:26px;min-width:0"></div>
+  </div>
+  <div class="row"><span class="lb" style="flex:1">🌙 底色<small style="opacity:.6"> 低音量不全黑</small></span><input type="color" id="musicBaseColor" value="#303030"></div>
+  <div class="row"><button class="btn g p" id="musicColorRandom" style="flex:1">🎲 随机</button>
+  <button class="btn a c" id="musicColorUnify" style="flex:1">🔗 统一</button>
+  <button class="btn r dgr" id="musicColorReset" style="flex:1">↺ 重置</button></div>
+  <div style="height:14px"></div>
   <div class="st">🔌 外设开关（可选，按需开启）</div>
   <div class="row"><span style="flex:1">🌡 DHT11 温湿度<small style="opacity:.6"> 接 D5 / GPIO14</small></span>
   <div class="sw" onclick="event.stopPropagation()"><label class="sw"><input type="checkbox" id="dhtToggle"><span class="tr"></span></label></div></div>
@@ -344,6 +386,11 @@ document.body.setAttribute('data-skin',_n);document.body.classList.add('sk'+_n);
   </div>
   <div class="cs" id="otaStatus"></div>
   <div class="opwrap" id="otaBarWrap" style="display:none"><div class="opbar" id="otaBar"></div></div>
+  <div class="st">文件升级</div>
+  <div class="fdrop" id="fwDrop"><div class="fn" id="fwName">拖入 .bin 固件或点击选择</div><div class="fh" id="fwHint">直连设备，不需要联网</div></div>
+  <input type="file" id="fwFile" accept=".bin,application/octet-stream" style="display:none">
+  <div class="opwrap" id="fwBarWrap" style="display:none"><div class="opbar" id="fwBar"></div></div>
+  <div class="cs" id="fwStatus"></div>
 </div></div></section>
 <section class="p accordion-panel skin-panel"><div class="ph accordion-header"><span class="ar">▼</span><span class="ti">🎨 界面皮肤</span><span class="tg" id="skinName">新粗野</span></div>
 <div class="pb accordion-body"><div class="in">
@@ -1079,6 +1126,18 @@ document.body.setAttribute('data-skin',_n);document.body.classList.add('sk'+_n);
         reverseState=data.reverse;
         document.getElementById('reverseToggle').checked=reverseState;
         updateReverseStatus();
+        /* 音乐模式色标：六个档位色块都跟设备上真正生效的颜色走（正在拖动的那个不覆盖） */
+        var _mr=data.musicRamp||'';
+        if(_mr){
+          var _mrs=_mr.split(',');
+          for(var _mi=0;_mi<_mrs.length&&_mi<6;_mi++){
+            var _mel=document.getElementById('musicStop'+_mi);
+            if(_mel&&activeControl!=='musicStop'+_mi)_mel.value='#'+_mrs[_mi];
+          }
+        }
+        if(data.color)mcSolid=data.color;
+        var _mbc=document.getElementById('musicBaseColor');
+        if(_mbc&&activeControl!=='musicBaseColor'&&data.musicBase)_mbc.value='#'+data.musicBase;
         if(data.solidAnim)updateAnimButtons(data.solidAnim);
         var _sig=[data.mode,data.color,data.brightness,data.speed,data.timerActive,data.ledCount,data.reverse,data.mqttLastMsg,data.mqttConnected].join('|');
         if(_lastStateSig!==null&&_lastStateSig!=='__local__'&&_sig!==_lastStateSig)updateStatus('\u72B6\u6001\u5DF2\u52A0\u8F7D');
@@ -1123,6 +1182,63 @@ document.body.setAttribute('data-skin',_n);document.body.classList.add('sk'+_n);
         .then(function(r){return r.text();})
         .then(function(t){if(st){st.textContent=t;st.style.color='#3a5';}})
         .catch(function(e){if(st){st.textContent='操作失败: '+e.message;st.style.color='#e05';}irT.checked=!on;});
+    });
+
+    /* ---- 音乐模式色标（灯带设置：按音量 0/20/40/60/80/100% 逐档配色）----
+       music 效果是随音量整体变色的：音量落在相邻两个档位之间时，设备按 HSV 插值过渡。
+       所以这里不是一个色块，而是每个音量档位一个色块；六个都同色 = 单色（音量只控亮度）。 */
+    var mcSolid='FFFFFF';      /* 单色模式真正生效的颜色，由 /state 的 color 字段回填 */
+    var mcStops=[];
+    for(var mcs=0;mcs<6;mcs++){ mcStops.push(document.getElementById('musicStop'+mcs)); }
+    function mcCollect(){
+      var a=[];
+      for(var i=0;i<mcStops.length;i++){ a.push(mcStops[i]?mcStops[i].value.replace('#','').toUpperCase():'FFFFFF'); }
+      return a.join(',');
+    }
+    function mcFill(hex){
+      for(var i=0;i<mcStops.length;i++){ if(mcStops[i])mcStops[i].value='#'+hex; }
+    }
+    /* 由一个色相角（0-360）生成全饱和颜色的 hex，避免随机出灰暗色 */
+    function mcHueHex(deg){
+      var h=deg/60, x=1-Math.abs(h%2-1), c;
+      if(h<1)c=[1,x,0]; else if(h<2)c=[x,1,0]; else if(h<3)c=[0,1,x];
+      else if(h<4)c=[0,x,1]; else if(h<5)c=[x,0,1]; else c=[1,0,x];
+      return c.map(function(v){var n=Math.round(v*255);return ('0'+n.toString(16)).slice(-2);}).join('').toUpperCase();
+    }
+    mcStops.forEach(function(el,i){
+      if(!el)return;
+      var cid='musicStop'+i;
+      el.addEventListener('input',function(){ sendCommandThrottled({musicolor:mcCollect()},cid); });
+      el.addEventListener('change',function(){ activeControl=null; sendCommand({musicolor:mcCollect()}); });
+    });
+    var mbC=document.getElementById('musicBaseColor');
+    if(mbC)mbC.addEventListener('input',function(e){
+      sendCommandThrottled({musicbase:e.target.value.replace('#','').toUpperCase()},'musicBaseColor');
+    });
+    if(mbC)mbC.addEventListener('change',function(e){
+      activeControl=null;
+      sendCommand({musicbase:e.target.value.replace('#','').toUpperCase()});
+    });
+    var mcR=document.getElementById('musicColorRandom');
+    if(mcR)mcR.addEventListener('click',function(){
+      /* 随机：一圈等距色相，相邻档位不会撞色，整段还是一道顺滑的渐变 */
+      var base=Math.random()*360;
+      for(var i=0;i<mcStops.length;i++){ if(mcStops[i])mcStops[i].value='#'+mcHueHex((base+i*60)%360); }
+      sendCommand({musicolor:mcCollect()});
+    });
+    var mcU=document.getElementById('musicColorUnify');
+    if(mcU)mcU.addEventListener('click',function(){
+      /* 统一：六个档位全部改成 0% 档位的颜色 = 整条灯带单色，音量只控亮度 */
+      var h0=mcStops[0]?mcStops[0].value.replace('#','').toUpperCase():mcSolid;
+      mcFill(h0);
+      sendCommand({musicolor:mcCollect()});
+      setTimeout(fetchCurrentState,300);
+    });
+    var mcZ=document.getElementById('musicColorReset');
+    if(mcZ)mcZ.addEventListener('click',function(){
+      /* 重置：设备恢复内置默认色标，再拉一次状态把六个色块刷回来 */
+      sendCommand({musicolor:'off'});
+      setTimeout(fetchCurrentState,300);
     });
 
     /* ---- OTA：两种模式（巴法云升级 / 手动升级）----
@@ -1179,6 +1295,39 @@ document.body.setAttribute('data-skin',_n);document.body.classList.add('sk'+_n);
       if(otaModeIsBemfa)otaSaveMode(true).then(function(t){otaShowStatus(t,true);})
         .catch(function(e){otaShowStatus('操作失败: '+e.message,false);});
     });
+    /* ---- 升级成功后的自动刷新 ----
+       设备刷完新固件会自己重启，重启过程中页面连不上，所以不能立刻刷新：
+       先等它掉线（= 正在重启），再连续两次连上（= 新固件已经起来），然后刷新页面。
+       刷新走带时间戳的地址，避免浏览器直接用缓存里的旧页面。 */
+    var otaReloading=false;
+    function otaReloadNow(say,msg){
+      if(otaReloading)return;
+      otaReloading=true;
+      window.otaBusy=true;
+      if(say&&msg)say(msg,true);
+      setTimeout(function(){location.replace('/?v='+Date.now());},800);
+    }
+    function otaReloadAfterReboot(say,msg,fallbackSec){
+      if(otaReloading)return;
+      var gone=false,back=0,waited=0;
+      window.otaBusy=true;
+      if(say&&msg)say(msg,true);
+      var tid=setInterval(function(){
+        waited++;
+        if(waited>90){clearInterval(tid);if(say)say('升级已提交，请手动刷新页面',true);return;}
+        fetch('/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw 0;return r.json();})
+          .then(function(){
+            if(gone){
+              if(++back>=2){clearInterval(tid);otaReloadNow(say,'新固件已就绪，正在刷新页面…');}
+            }else if(fallbackSec&&waited>=fallbackSec){
+              clearInterval(tid);otaReloadNow(say,'正在刷新页面…');
+            }
+          })
+          .catch(function(){
+            if(!gone){gone=true;if(say)say('设备重启中，恢复后自动刷新页面…',true);}
+          });
+      },1000);
+    }
     /* 巴法云模式：一键升级 = 立即检查，有新版本直接刷 */
     if(ocb&&oci){
       var otaPoll=null,otaSaw=false;
@@ -1200,15 +1349,20 @@ document.body.setAttribute('data-skin',_n);document.body.classList.add('sk'+_n);
                 otaInfo(d);ocb.disabled=false;clearInterval(otaPoll);
                 if(otaBarWrap)otaBarWrap.style.display='none';
                 oci.innerHTML+='<br>✓ 升级完成';
-                window.otaBusy=false;
+                /* 设备已经带着新固件回来了，直接刷新 */
+                otaReloadNow(otaShowStatus,'✓ 升级完成，正在刷新页面…');
               }).catch(function(){});
               return;
             }
             fetch('/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw 0;return r.json();}).then(function(d){
               otaInfo(d);ocb.disabled=false;clearInterval(otaPoll);
               if(otaBarWrap)otaBarWrap.style.display='none';
-              if(d.otaHasNew)oci.innerHTML+='<br>⬆ 已触发升级…';
               window.otaBusy=false;
+              if(d.otaHasNew){
+                oci.innerHTML+='<br>⬆ 已触发升级…';
+                /* 设备马上会下载并重启：等它重启回来再刷新 */
+                otaReloadAfterReboot(function(t){oci.textContent=t;},'已触发升级，等设备重启后自动刷新…',0);
+              }
             }).catch(function(){});
           }).catch(function(){});
         },1000);
@@ -1225,17 +1379,132 @@ document.body.setAttribute('data-skin',_n);document.body.classList.add('sk'+_n);
           otaShowStatus(t,true);
           if(otaBarWrap)otaBarWrap.style.display='';
           otaBarSet(0);
+          var mSaw=false;
           var mp=setInterval(function(){
             fetch('/otastatus',{cache:'no-store'}).then(function(r){return r.text();}).then(function(v){
               var p=parseInt(v,10);
               if(p===-2){otaShowStatus('✗ 升级失败，设备已回退',false);clearInterval(mp);otaBtn.disabled=false;if(otaBarWrap)otaBarWrap.style.display='none';return;}
-              if(p>=100){otaBarSet(100);otaShowStatus('写入 Flash 中（请勿断电）…',true);return;}
-              if(p>=0){otaBarSet(Math.max(p,3));otaShowStatus('正在下载 '+p+'%…',true);return;}
+              if(p>=100){mSaw=true;otaBarSet(100);otaShowStatus('写入 Flash 中（请勿断电）…',true);return;}
+              if(p>=0){mSaw=true;otaBarSet(Math.max(p,3));otaShowStatus('正在下载 '+p+'%…',true);return;}
+              if(mSaw&&p===-1){
+                /* 进度归零 = 设备已带着新固件重启回来 */
+                clearInterval(mp);otaBtn.disabled=false;otaBarSet(100);
+                otaReloadNow(otaShowStatus,'✓ 升级成功，正在刷新页面…');
+                return;
+              }
             }).catch(function(){});
           },1000);
         }).catch(function(e){otaShowStatus('升级请求失败: '+e.message,false);otaBtn.disabled=false;});
       });
     }
+
+    /* ---- 文件升级：选择或拖入 .bin，浏览器直传设备（不联网、不经巴法云）---- */
+    var fwDrop=document.getElementById('fwDrop');
+    var fwName=document.getElementById('fwName');
+    var fwHint=document.getElementById('fwHint');
+    var fwInput=document.getElementById('fwFile');
+    var fwBarWrap=document.getElementById('fwBarWrap');
+    var fwBar=document.getElementById('fwBar');
+    var fwSt=document.getElementById('fwStatus');
+    var fwBusy=false;
+    function fwBarSet(p){if(fwBar)fwBar.style.width=p+'%';}
+    function fwSay(t,ok){if(fwSt){fwSt.textContent=t;fwSt.style.color=ok?'#3a5':'#e05';}}
+    function fwReset(){
+      fwBusy=false;
+      if(fwDrop)fwDrop.classList.remove('over');
+      if(fwInput)fwInput.value='';
+      if(fwBarWrap)fwBarWrap.style.display='none';
+      if(fwName)fwName.textContent='拖入 .bin 固件或点击选择';
+      if(fwHint)fwHint.textContent='直连设备，不需要联网';
+      window.otaBusy=false;
+    }
+    function fwUpload(file){
+      if(fwBusy)return;
+      if(!file)return;
+      function reject(msg){fwSay(msg,false);if(fwInput)fwInput.value='';}
+      if(!/\.bin$/i.test(file.name)&&!/octet-stream/.test(file.type||'')){
+        reject('请选择 .bin 固件文件');return;
+      }
+      if(file.size<1024){reject('文件太小，不是有效的固件');return;}
+      if(file.size>1040000){
+        reject('文件太大（'+Math.round(file.size/1024)+' KB），超出设备固件区大小');return;
+      }
+      fwBusy=true;
+      window.otaBusy=true;
+      if(fwName)fwName.textContent=file.name;
+      if(fwHint)fwHint.textContent=Math.round(file.size/1024)+' KB · 上传中，请勿断电';
+      if(fwBarWrap)fwBarWrap.style.display='';
+      fwBarSet(0);
+      fwSay('正在上传固件…',true);
+
+      var xhr=new XMLHttpRequest();
+      xhr.open('POST','/updatefw',true);
+      xhr.setRequestHeader('Content-Type','application/octet-stream');
+      xhr.upload.onprogress=function(e){
+        if(!e.lengthComputable)return;
+        /* 上传到设备最多占到 85%，剩下 15% 是设备写 Flash 校验 */
+        var p=Math.round(e.loaded/e.total*85);
+        fwBarSet(p);
+        fwSay('正在上传 '+Math.round(e.loaded/e.total*100)+'%（请勿断电）…',true);
+      };
+      xhr.onload=function(){
+        if(xhr.status===200){
+          fwBarSet(100);
+          if(fwHint)fwHint.textContent='已写入，重启中…';
+          /* 设备 2.5 秒后重启，等它重启回来再自动刷新页面 */
+          otaReloadAfterReboot(fwSay,'✓ 升级成功，设备重启中，稍后自动刷新页面',25);
+        }else{
+          fwSay('✗ 升级失败：'+((xhr.responseText||'').replace(/^升级失败:\s*/,'')||('HTTP '+xhr.status)),false);
+          fwReset();
+        }
+      };
+      xhr.onerror=function(){
+        /* 设备重启会掐断连接，此时其实多半已经成功，交给 /fwstatus 判定 */
+        fetch('/fwstatus',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+          if(d.done){fwBarSet(100);otaReloadAfterReboot(fwSay,'✓ 升级成功，设备重启中，稍后自动刷新页面',25);}
+          else{fwSay('✗ 上传中断：'+(d.error||'连接断开'),false);fwReset();}
+        }).catch(function(){fwSay('✗ 上传中断，设备已离线（可能正在重启）',false);});
+      };
+      xhr.send(file);
+    }
+    if(fwDrop){
+      fwDrop.addEventListener('click',function(){if(fwInput&&!fwBusy)fwInput.click();});
+      ['dragenter','dragover'].forEach(function(ev){
+        fwDrop.addEventListener(ev,function(e){
+          e.preventDefault();e.stopPropagation();
+          if(!fwBusy)fwDrop.classList.add('over');
+        });
+      });
+      ['dragleave','dragend'].forEach(function(ev){
+        fwDrop.addEventListener(ev,function(e){
+          e.preventDefault();e.stopPropagation();
+          fwDrop.classList.remove('over');
+        });
+      });
+      fwDrop.addEventListener('drop',function(e){
+        e.preventDefault();e.stopPropagation();
+        fwDrop.classList.remove('over');
+        var dt=e.dataTransfer;
+        if(!dt||!dt.files||!dt.files.length)return;
+        fwUpload(dt.files[0]);
+      });
+    }
+    if(fwInput){
+      fwInput.addEventListener('change',function(){
+        if(fwInput.files&&fwInput.files.length)fwUpload(fwInput.files[0]);
+      });
+    }
+    /* 整页兜底：拖到空白处不要被浏览器当成"打开文件" */
+    window.addEventListener('dragover',function(e){
+      if(e.dataTransfer&&e.dataTransfer.types&&Array.prototype.indexOf.call(e.dataTransfer.types,'Files')>-1){
+        e.preventDefault();
+      }
+    });
+    window.addEventListener('drop',function(e){
+      if(e.target===fwDrop||(fwDrop&&fwDrop.contains(e.target)))return;
+      if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length)e.preventDefault();
+    });
+
 
 
       document.querySelectorAll('.mode-btn').forEach(function(btn){
@@ -2084,6 +2353,7 @@ void setup() {
   // 立刻初始化灯带（此时 num_leds 已确定）
   FastLED.addLeds<WS2812, LED_PIN, GRB>(leds, num_leds);
   FastLED.setBrightness(brightness);
+  musicRampReset();   // 音乐色标：先装上内置默认渐变，网页里可以逐档改
 
   // ============================================================
   // 恢复出厂设置：连续 BOOT_RESET_COUNT 次"快速断电"
@@ -2330,6 +2600,23 @@ void loop() {
     }
   }
 
+  // ---- 文件升级（网页直传 .bin）：上传看门狗 + 写完后的延时重启 ----
+  // 固件在 /updatefw 的 body 回调里已经写进 Flash 并登记了 eboot，
+  // 这里只负责：上传中途断线时收尾、以及等网页把"升级成功"响应收完再重启。
+  fwUploadTick();
+  if (fwRebootAt != 0 && millis() >= fwRebootAt) {
+    // 清掉巴法云版本基准：这份固件是本地直传的，巴法云上没有它的版本号。
+    // 不清的话，下一次自动检查会误判"巴法云上有新版本"而把刚刷的固件覆盖回去。
+    // 清空后下次检查只把远程版本登记为基准，不刷机（见 otaCheckBemfa 首次检查分支）。
+    otaLastUnix    = 0;
+    otaLastVersion = 0;
+    savePeriphFlags();
+    DEBUG_PRINTLN("[FW] 重启到新固件");
+    fill_solid_new(leds, num_leds, CRGB::Black);
+    delay(200);
+    ESP.restart();
+  }
+
   // ---- 红外遥控（网页"灯带设置"里可关闭；关闭时不扫描，省 CPU）----
   if (irEnabled && irrecv.decode(&results)) {
     hongwai(results.value);
@@ -2403,6 +2690,19 @@ void loop() {
     inMusicMode = false;
   }
 
+  // ---- 音乐亮度模式（music1）超时检测 ----
+  if (inMusic1Mode) {
+    if (millis() - lastMusic1Update > MUSIC_TIMEOUT) {
+      currentMode = previousModeBeforeMusic1;
+      inMusic1Mode = false;
+      resetEffectState();
+      DEBUG_PRINTLN("退出音乐亮度模式，恢复至: " + previousModeBeforeMusic1);
+    }
+  }
+  if (inMusic1Mode && currentMode != "music1") {
+    inMusic1Mode = false;
+  }
+
   // ---- 定时关闭 ----
   if (!inBatteryMode && timerActive && millis() >= timerEndTime) {
     timerActive = false;
@@ -2473,6 +2773,7 @@ void loop() {
       case 26120: fireworkExplosion();    break;  // "firework"    ('f'*256+8)
       case 25095: showBatteryLevel();     break;  // "battery"     ('b'*256+7)
       case 27909: musicVisualization();   break;  // "music"       ('m'*256+5)
+      case 27910: musicBrightness();      break;  // "music1"      ('m'*256+6)
       case 29446: /* single: 保持不动 */ break;  // "single"      ('s'*256+6)
 
       // ---- 带内联逻辑型 ----

@@ -6,6 +6,7 @@
  *   - 14 种基础灯效（彩虹、单色、剧院、彩纸、呼吸、星光、极光、
  *                    蹦迪、随机跳色、踏步、火花、彩跑、心跳、烟花）
  *   - 音乐可视化（music，通过 HTTP /music 接收音量数据）
+ *   - 音乐亮度（music1，通过 HTTP /music1 接收音量数据，整条灯带随音量明暗）
  *   - 电量显示（battery）
  *
  * 所有函数依赖 config.h 中的全局变量，由 LAND_LED.ino 提供实际定义。
@@ -435,6 +436,59 @@ void ICACHE_FLASH_ATTR fireworkExplosion() {
 }
 
 // ============================================================
+// 音乐模式色标（音量 % → 颜色）
+// ============================================================
+// 音量轴被切成 6 个档位（0/20/40/60/80/100%），每档一个颜色。
+// 音量落在相邻两档之间时按 HSV 插值（色相走最短路径），所以档位之间是平滑过渡。
+// 默认色标取的是原来那套算法在 6 个档位上的颜色：
+//   0% 纯蓝 → 20% 靛 → 40% 紫 → 60% 青绿 → 80% 橄榄黄 → 100% 红
+// 网页「灯带设置 → 音乐模式颜色」里可以逐档改，六个都改成同色就是单色模式。
+static const uint8_t musicRampDefaultHue[MUSIC_RAMP_STOPS] = { 160, 176, 192, 128,  64,   0 };
+static const uint8_t musicRampDefaultSat[MUSIC_RAMP_STOPS] = { 255, 248, 242, 235, 228, 222 };
+
+/** 设置第 i 档的颜色（RGB 给网页显示，HSV 供插值使用）。 */
+void musicRampSet(uint8_t i, const CRGB& c) {
+  if (i >= MUSIC_RAMP_STOPS) return;
+  musicRampColor[i] = c;
+  musicRampHSV[i]   = rgb2hsv_approximate(c);
+}
+
+/** 恢复内置默认色标。 */
+void musicRampReset() {
+  for (uint8_t i = 0; i < MUSIC_RAMP_STOPS; i++) {
+    musicRampHSV[i]   = CHSV(musicRampDefaultHue[i], musicRampDefaultSat[i], 255);
+    musicRampColor[i] = CRGB(musicRampHSV[i]);
+  }
+  musicRampCustom = false;
+  musicBaseColor  = CRGB(48, 48, 48);   // 底色一并回默认：偏暗的白
+}
+
+/** 取音量 volume(0-100) 对应的颜色（相邻档位之间 HSV 插值）。 */
+CRGB musicRampColorAt(float volume) {
+  if (volume <= musicRampPct[0]) return musicRampColor[0];
+
+  for (uint8_t i = 1; i < MUSIC_RAMP_STOPS; i++) {
+    if (volume > musicRampPct[i]) continue;
+
+    uint8_t t = map((int)volume, musicRampPct[i - 1], musicRampPct[i], 0, 255);
+    const CHSV& a = musicRampHSV[i - 1];
+    const CHSV& b = musicRampHSV[i];
+
+    // 色相差值走最短路径（色环是 256 一圈）
+    int16_t dh = (int16_t)b.h - (int16_t)a.h;
+    if (dh >  127) dh -= 256;
+    if (dh < -128) dh += 256;
+
+    uint8_t h = (uint8_t)((int16_t)a.h + (int16_t)((int32_t)dh * t / 255));
+    uint8_t s = (uint8_t)((int16_t)a.s + (int16_t)((int32_t)((int16_t)b.s - (int16_t)a.s) * t / 255));
+    uint8_t v = (uint8_t)((int16_t)a.v + (int16_t)((int32_t)((int16_t)b.v - (int16_t)a.v) * t / 255));
+    return CRGB(CHSV(h, s, v));
+  }
+
+  return musicRampColor[MUSIC_RAMP_STOPS - 1];
+}
+
+// ============================================================
 // 音乐可视化
 // ============================================================
 
@@ -443,16 +497,15 @@ void ICACHE_FLASH_ATTR fireworkExplosion() {
  *
  * 根据 musicVolume（0-100）动态计算：
  *  - 点亮数量：从左向右展开，音量越大延伸越远
- *  - 颜色：低音量偏蓝，高音量偏红
+ *  - 颜色：按音量查色标 musicRampColorAt()，所以整条灯带会随音量整体变色；
+ *          网页「灯带设置 → 音乐模式颜色」里可逐档改这 6 个颜色
  *  - 亮度：非线性映射，音量越大越亮
  *  - 闪烁点：仅在音量 > 40 时随机生成，带短拖尾
  */
 void musicVisualization() {
   static float   smoothedVolume  = 0;
   static float   prevSmoothed    = 0;
-  static uint8_t hue             = 0;
   static uint8_t brightnessLocal = 0;
-  static uint8_t saturation      = 0;
   static float   ledFactor       = 0;
   static int     ledsToLight     = 0;
 
@@ -460,17 +513,12 @@ void musicVisualization() {
   smoothedVolume = 0.3f * musicVolume + 0.5f * smoothedVolume + 0.2f * prevSmoothed;
   prevSmoothed   = smoothedVolume;
 
-  // 颜色映射：<40 蓝区，>40 渐变到红
-  if (smoothedVolume < 40) {
-    hue = map(smoothedVolume, 0, 40, 160, 192);
-  } else {
-    hue = map(smoothedVolume, 40, 100, 192, 0);
-  }
+  // 颜色映射：整条灯带这一刻该用哪个颜色（按音量查色标）
+  CRGB rampColor = musicRampColorAt(smoothedVolume);
 
   // 非线性亮度映射
   brightnessLocal = map(smoothedVolume, 0, 100, 50, 255);
   brightnessLocal = constrain(brightnessLocal * brightnessLocal / 200, 50, 255);
-  saturation      = 255 - constrain((uint8_t)(smoothedVolume / 3), 0, 50);
 
   // 点亮数量（指数增长，使中低音量变化更敏感）
   ledFactor   = pow(smoothedVolume / 100.0f, 1.3f);
@@ -480,29 +528,31 @@ void musicVisualization() {
   // 余辉效果
   fadeToBlackBy(leds, num_leds, 20);
 
-  // 绘制渐变柱状（从左向右展开）
+  // 底色：先把整条灯带"垫"到一个最低亮度（按通道取较大值，不叠加所以不会过曝）。
+  // 这样音量很低、柱体很暗的时候也不至于整条全黑；黑色 = 不加底色。
+  if (musicBaseColor.r || musicBaseColor.g || musicBaseColor.b) {
+    for (int i = 0; i < num_leds; i++) leds[i] |= musicBaseColor;
+  }
+
+  // 绘制渐变柱（从左向右展开）
   for (int i = 0; i < ledsToLight; i++) {
     float distanceFactor   = (ledsToLight > 1) ? (float)i / (ledsToLight - 1.0f) : 0;
     uint8_t pixelBrightness = brightnessLocal * (1.0f - distanceFactor * distanceFactor);
     int pos = i;
 
-    if (pos < num_leds) {
-      if (smoothedVolume > 70) {
-        CRGB redBoost = CHSV(hue, saturation, pixelBrightness);
-        redBoost.r = min(255, redBoost.r + 50);
-        redBoost.g = max(0,   redBoost.g - 30);
-        leds[pos] += blend(
-          CHSV(hue, saturation, pixelBrightness),
-          redBoost,
-          map(i, 0, ledsToLight - 1, 0, 200)
-        );
-      } else {
-        leds[pos] += CHSV(hue, saturation, pixelBrightness);
-      }
-      if (distanceFactor > 0.8f) {
-        uint8_t highlight = 150 + constrain((uint8_t)(smoothedVolume - 70), 0, 30) * 3;
-        leds[pos] += CHSV(hue - 10, 200, highlight);
-      }
+    if (pos >= num_leds) continue;
+
+    // 柱体颜色 = 当前音量对应的色标色，只按亮度缩放
+    CRGB pixel = rampColor;
+    pixel.nscale8_video(pixelBrightness);
+    leds[pos] += pixel;
+
+    // 柱体末端加一点高光
+    if (distanceFactor > 0.8f) {
+      uint8_t highlight = 150 + constrain((uint8_t)(smoothedVolume - 70), 0, 30) * 3;
+      CRGB hi = rampColor;
+      hi.nscale8_video(highlight);
+      leds[pos] += hi;
     }
   }
 
@@ -529,7 +579,9 @@ void musicVisualization() {
     }
     sparkPos       = constrain(sparkPos, 0, num_leds - 1);
     sparkBrightness = 140 + map(smoothedVolume, 40, 100, 0, 60);
-    sparkColor     = CHSV(hue - 20, 200, sparkBrightness);
+    // 闪烁点用当前色标的颜色，只是更亮
+    sparkColor = rampColor;
+    sparkColor.nscale8_video(sparkBrightness);
 
     leds[sparkPos] = blend(leds[sparkPos], sparkColor, 180);
     for (int j = 1; j <= 2; j++) {
@@ -540,5 +592,54 @@ void musicVisualization() {
     }
   }
 
+  fanxiang(reverseDisplay, leds, num_leds);
+}
+
+// ============================================================
+// 音乐亮度（music1）
+// ============================================================
+
+/**
+ * @brief 音乐亮度效果（整条灯带亮度随音量变化）。
+ *
+ * 由 HTTP /music1?volume=0~100 驱动：
+ *  - 整条灯带填充当前单色 solidColor（为纯黑时改用白光）
+ *  - 亮度按 music1Volume 缩放：音量越大越亮，音量为 0 时基本熄灭
+ *  - 三段加权平滑消除请求值抖动，指数曲线让中小音量的变化更明显
+ *
+ * @note 这里只缩放像素值，不改动全局 brightness，
+ *       所以用户在网页设置的总亮度仍然作为主控生效，
+ *       退出该模式后也不会留下被改过的亮度。
+ */
+void musicBrightness() {
+  static float smoothed = 0;
+  static float prev     = 0;
+  static unsigned long lastDraw = 0;
+
+  // 限速重绘：这条效果每帧只改亮度，没必要跑满 loop（WS2812 双次 show 很占时间，
+  // 太频繁会影响 WiFi/网页响应）。20ms 一帧足够顺滑。
+  unsigned long now = millis();
+  if (now - lastDraw < 20) return;
+  lastDraw = now;
+
+  // 三段加权平滑（与 musicVisualization 同一套参数）
+  smoothed = 0.3f * music1Volume + 0.5f * smoothed + 0.2f * prev;
+  prev     = smoothed;
+  if (smoothed < 0.01f) smoothed = 0;   // 收敛到 0，避免残留微光
+
+  // 音量 0~100 → 亮度 0~255（指数曲线）
+  float norm = smoothed / 100.0f;
+  if (norm > 1.0f) norm = 1.0f;
+  if (norm < 0.0f) norm = 0.0f;
+  uint8_t level = (uint8_t)(pow(norm, 1.3f) * 255.0f + 0.5f);
+
+  // 底色：跟随网页选中的单色；黑色（=关闭色）时改用白光
+  CRGB base = solidColor;
+  if (base.r == 0 && base.g == 0 && base.b == 0) base = CRGB::White;
+
+  CRGB color = base;
+  color.nscale8_video(level);   // 按音量缩放整条灯带亮度
+
+  fill_solid(leds, num_leds, color);
   fanxiang(reverseDisplay, leds, num_leds);
 }

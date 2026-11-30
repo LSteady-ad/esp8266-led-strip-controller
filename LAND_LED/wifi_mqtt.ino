@@ -6,7 +6,7 @@
  *  - WiFi 配置加载 / 保存（EEPROM）
  *  - WiFi 连接（STA + AP 双模式）
  *  - MQTT 连接与回调（巴法云）
- *  - AsyncWebServer 路由注册（/、/control、/scanwifi、/wifilist、/state、/events、/update、/music）
+ *  - AsyncWebServer 路由注册（/、/control、/scanwifi、/wifilist、/state、/events、/update、/music、/music1）
  *
  * 此文件由 Arduino IDE 自动与主文件合并编译，无需额外 include。
  */
@@ -1196,10 +1196,58 @@ static const char FAVICON_SVG[] PROGMEM =
   "'6.8' height='2.4' rx='1.2' fill='#FFC400'/><rect x='13.7' y='22.2' width='4.6' height='2.6'"
   " rx='1.3' fill='#FF9A00'/></svg>";
 
+// ---------------------------------------------------------------------------
+// 文件升级（浏览器直传 .bin）
+//
+// 网页「文件升级」把 .bin 作为请求体 POST 到 /updatefw（Content-Type:
+// application/octet-stream），固件在 body 回调里边收边写 Flash，不需要联网，
+// 也不需要先把固件传到巴法云。
+//
+// 为什么直接在这里写 Flash 而不交给 loop()：
+//   AsyncWebServer 的 body 回调每收到一块数据就调一次，正好是流式写入的时机；
+//   先缓冲再写需要一整份固件的 RAM（ESP8266 装不下）。
+// ---------------------------------------------------------------------------
+static bool   fwUpStarted = false;  ///< 本次上传是否已开始写 Flash
+static bool   fwUpDone    = false;  ///< 本次上传的请求体是否已收完
+static bool   fwUpFailed  = false;  ///< 本次上传是否已失败
+static size_t fwUpWritten = 0;      ///< 已写入字节数（进度用）
+static String fwUpError   = "";     ///< 失败原因（给网页显示）
+static unsigned long fwUpLastRx = 0; ///< 上次收到数据的时刻（检测上传中途断线）
+
+/**
+ * @brief 收尾：把 Update 从"运行中"状态清掉，避免一次失败后续再也传不了。
+ */
+static void fwUpAbort(const String& why) {
+  if (!fwUpFailed) {
+    fwUpError  = why;
+    fwUpFailed = true;
+    otaProgress = -2;
+    DEBUG_PRINTLN("[FW] 文件升级失败: " + why);
+  }
+  if (Update.isRunning()) Update.end(false);
+  Update.runAsync(false);   // 还原全局设置，避免影响之后的 httpUpdate
+}
+
+/**
+ * @brief 上传看门狗：loop 里调用。
+ *
+ * 网页传到一半关掉标签页/断网时，AsyncWebServer 不会再回调，
+ * Update 会一直停在"写入中"。这里 20 秒没收到数据就主动放弃，
+ * 否则下一次上传 begin() 会因 already running 直接失败。
+ */
+void fwUploadTick() {
+  if (!fwUpStarted || fwUpDone || fwUpFailed) return;
+  if (millis() - fwUpLastRx < 20000) return;
+  fwUpAbort("上传中断（20 秒没有收到数据）");
+}
+
 void setupWebServer() {
   // ---- GET / ----
   server.on("/", HTTP_GET, [](AsyncWebServerRequest* request) {
-    request->send_P(200, "text/html; charset=utf-8", index_html);
+    // 升级后页面会自动刷新，这里禁止浏览器缓存首页，确保拿到新固件的界面
+    AsyncWebServerResponse* resp = request->beginResponse_P(200, "text/html; charset=utf-8", index_html);
+    resp->addHeader("Cache-Control", "no-store");
+    request->send(resp);
     DEBUG_PRINTLN("已发送网页界面");
   });
 
@@ -1320,6 +1368,100 @@ void setupWebServer() {
           solidColor = newColor;
         }
       }
+    }
+
+    // 处理音乐模式色标（网页「灯带设置 → 音乐模式颜色」，6 档：音量 0/20/40/60/80/100%）
+    //   musicolor=RRGGBB            6 个档位全部设成这个颜色（=固定单色，音量只控亮度）
+    //   musicolor=RRGGBB,...×6      逗号分隔逐档设置（必须是 6 个）
+    //   musicolor=random            随机一套等距色相（相邻档位不撞色）
+    //   musicolor=solid             6 个档位统一成 0% 档位的颜色（整条灯带单色，音量只控亮度）
+    //   musicolor=off / reset       恢复内置默认色标
+    if (request->hasParam("musicolor")) {
+      String mc = request->getParam("musicolor")->value();
+      mc.trim();
+
+      if (mc.length() == 0) {
+        request->send(400, "text/plain", "缺少音乐颜色参数");
+        return;
+      }
+
+      if (mc == "off" || mc == "reset") {
+        musicRampReset();
+      } else if (mc == "random") {
+        // 六个档位取一圈等距色相，整段仍是顺滑渐变
+        uint8_t base = random8();
+        for (uint8_t i = 0; i < MUSIC_RAMP_STOPS; i++) {
+          musicRampSet(i, CRGB(CHSV((uint8_t)(base + (uint16_t)i * 256 / MUSIC_RAMP_STOPS), 255, 255)));
+        }
+        musicRampCustom = true;
+      } else if (mc == "solid") {
+        // 统一：六个档位全部改成 0% 档位的颜色 → 整条灯带单色，音量只控亮度
+        CRGB one = musicRampColor[0];
+        for (uint8_t i = 0; i < MUSIC_RAMP_STOPS; i++) musicRampSet(i, one);
+        musicRampCustom = true;
+      } else {
+        // 颜色列表：1 个 = 全部同色，MUSIC_RAMP_STOPS 个 = 逐档设置
+        uint8_t idx   = 0;
+        int     start = 0;
+        bool    bad   = false;
+
+        while (start <= (int)mc.length()) {
+          int    comma = mc.indexOf(',', start);
+          String part  = (comma < 0) ? mc.substring(start) : mc.substring(start, comma);
+          part.trim();
+
+          if (part.length() != 6) { bad = true; break; }
+          for (uint8_t k = 0; k < 6; k++) {
+            char ch = part[k];
+            if (!((ch >= '0' && ch <= '9') ||
+                  (ch >= 'a' && ch <= 'f') ||
+                  (ch >= 'A' && ch <= 'F'))) { bad = true; break; }
+          }
+          if (bad) break;
+
+          if (idx < MUSIC_RAMP_STOPS) musicRampSet(idx, hexToCRGB(part));
+          idx++;
+
+          if (comma < 0) break;
+          start = comma + 1;
+        }
+
+        if (bad || (idx != 1 && idx != MUSIC_RAMP_STOPS)) {
+          request->send(400, "text/plain", "无效的颜色值（需要 6 位十六进制，或用逗号分隔 6 个）");
+          return;
+        }
+
+        if (idx == 1) {
+          // 只给了一个颜色 → 六个档位都设成它
+          CRGB one = musicRampColor[0];
+          for (uint8_t i = 0; i < MUSIC_RAMP_STOPS; i++) musicRampSet(i, one);
+        }
+        musicRampCustom = true;
+      }
+
+      DEBUG_PRINT("音乐模式色标: ");
+      DEBUG_PRINTLN(musicRampCustom ? "自定义" : "默认");
+    }
+
+    // 处理音乐模式底色（music 效果整条灯带垫的一层暗色，避免音量低时全黑）
+    //   musicbase=RRGGBB    底色；000000 = 不加底色
+    if (request->hasParam("musicbase")) {
+      String mb = request->getParam("musicbase")->value();
+      mb.trim();
+      if (mb.startsWith("#")) mb = mb.substring(1);
+
+      bool ok = (mb.length() == 6);
+      for (uint8_t k = 0; ok && k < 6; k++) {
+        char ch = mb[k];
+        if (!((ch >= '0' && ch <= '9') ||
+              (ch >= 'a' && ch <= 'f') ||
+              (ch >= 'A' && ch <= 'F'))) ok = false;
+      }
+      if (!ok) {
+        request->send(400, "text/plain", "无效的底色值（需要 6 位十六进制）");
+        return;
+      }
+      musicBaseColor = hexToCRGB(mb);
     }
 
     // 处理亮度参数（0-100 → 1-255）
@@ -1711,6 +1853,10 @@ void setupWebServer() {
       result = "亮度已调整为 " + request->getParam("brightness")->value() + "%";
     } else if (request->hasParam("speed")) {
       result = "速度已调整为 " + request->getParam("speed")->value();
+    } else if (request->hasParam("musicolor")) {
+      result = musicRampCustom ? "音乐色标已设置" : "音乐色标已恢复默认";
+    } else if (request->hasParam("musicbase")) {
+      result = "音乐底色已设置";
     } else if (request->hasParam("color") && request->hasParam("mode")) {
       result = "颜色已设置";
     } else if (request->hasParam("color")) {
@@ -1845,6 +1991,24 @@ void setupWebServer() {
     sprintf(colorHex, "%02X%02X%02X", solidColor.r, solidColor.g, solidColor.b);
     doc["color"]      = colorHex;
 
+    // 音乐模式色标（网页「灯带设置 → 音乐模式颜色」回填用）
+    // musicRamp = "RRGGBB,RRGGBB,..." 共 6 个，依次对应音量 0/20/40/60/80/100%
+    char musicRampHex[MUSIC_RAMP_STOPS * 7];
+    int  musicRampLen = 0;
+    for (uint8_t i = 0; i < MUSIC_RAMP_STOPS; i++) {
+      if (i > 0) musicRampHex[musicRampLen++] = ',';
+      musicRampLen += sprintf(musicRampHex + musicRampLen, "%02X%02X%02X",
+                              musicRampColor[i].r, musicRampColor[i].g, musicRampColor[i].b);
+    }
+    doc["musicRamp"]       = musicRampHex;
+    doc["musicRampCustom"] = musicRampCustom;
+
+    // 音乐模式底色（网页色块回填用）
+    char musicBaseHex[7];
+    sprintf(musicBaseHex, "%02X%02X%02X",
+            musicBaseColor.r, musicBaseColor.g, musicBaseColor.b);
+    doc["musicBase"] = musicBaseHex;
+
     doc["brightness"] = map(brightness, 1, 255, 0, 100);
     doc["speed"]      = effectSpeed;
     doc["ledCount"]   = num_leds;
@@ -1970,6 +2134,26 @@ void setupWebServer() {
     }
   });
 
+  // ---- GET /music1（音乐亮度接口）----
+  // 与 /music 的区别：不画柱状/闪烁，而是让整条灯带的亮度随音量变化。
+  // 参数 volume = 0~100（0 基本熄灭，100 全亮）。
+  server.on("/music1", HTTP_GET, [](AsyncWebServerRequest* request) {
+    if (request->hasParam("volume")) {
+      lastMusic1Update = millis();
+      music1Volume     = constrain(request->getParam("volume")->value().toInt(), 0, 100);
+
+      if (!inMusic1Mode) {
+        previousModeBeforeMusic1 = currentMode;
+        currentMode   = "music1";
+        inMusic1Mode  = true;
+        resetEffectState();
+      }
+      request->send(200, "text/plain", "Brightness volume updated: " + String(music1Volume) + "%");
+    } else {
+      request->send(400, "text/plain", "Missing volume parameter");
+    }
+  });
+
   // ---- GET /ota（一键 HTTP 升级）----
   // 参数 url = 固件 .bin 下载链接。立即返回"开始升级"，随后在后台执行升级；
   // 升级成功会自动重启到新固件，失败则回到当前固件继续运行。
@@ -2020,6 +2204,108 @@ void setupWebServer() {
     otaUrl = url;
     // 用一个标志交给 loop() 执行，避免在 AsyncWebServer 回调里做耗时/重启操作
     otaPendingUrl = otaUrl;
+  });
+
+  // ---- POST /updatefw（浏览器直传 .bin 固件：文件升级）----
+  // 请求体就是整个 .bin，边收边写 Flash。上传完约 2.5 秒后自动重启。
+  server.on("/updatefw", HTTP_POST,
+    [](AsyncWebServerRequest* request) {
+      // 请求体已全部收完，这里只负责把结果告诉网页
+      if (fwUpFailed || !fwUpStarted) {
+        String msg = fwUpError.length() ? fwUpError : String("没有收到固件数据");
+        request->send(500, "text/plain", "升级失败: " + msg);
+        return;
+      }
+      if (!fwUpDone) {
+        request->send(500, "text/plain", "升级失败: 数据不完整");
+        return;
+      }
+      request->send(200, "text/plain", "升级成功，设备即将重启...");
+      fwRebootAt = millis() + 2500;   // 留时间把响应发出去
+      DEBUG_PRINTLN("[FW] 文件升级成功，2.5 秒后重启");
+    },
+    NULL,   // onUpload（multipart 用不到）
+    [](AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
+      // 每收到一块就写一块。index==0 时开一次 Update。
+      fwUpLastRx = millis();   // 喂看门狗
+      if (fwUpFailed) return;
+
+      if (index == 0) {
+        // 上一次的残留状态清干净
+        fwUpStarted = false;
+        fwUpDone    = false;
+        fwUpFailed  = false;
+        fwUpWritten = 0;
+        fwUpError   = "";
+        otaProgress = 0;
+
+        // 上一次上传如果中途断线，Update 可能还挂在"运行中"状态，
+        // 不清理的话 begin() 会直接失败（already running）→ 以后再也传不了。
+        if (Update.isRunning()) Update.end(false);
+
+        if (total == 0) {
+          fwUpAbort("浏览器没有提供文件大小，请换用 Chrome / Edge 再试");
+          return;
+        }
+        if (total < 1024) {
+          fwUpAbort("固件太小（" + String((unsigned)total) + " 字节），不是有效的 .bin");
+          return;
+        }
+        // ESP8266 固件第一个字节固定是 0xE9，先挡掉选错文件的情况
+        if (len == 0 || data[0] != 0xE9) {
+          fwUpAbort("这不是 ESP8266 固件（文件头不是 0xE9）");
+          return;
+        }
+        if (total > ESP.getFreeSketchSpace()) {
+          fwUpAbort("固件太大：需要 " + String((unsigned)total)
+                    + " 字节，可用 " + String((unsigned)ESP.getFreeSketchSpace()) + " 字节");
+          return;
+        }
+        // runAsync(true)：不要在 AsyncWebServer 的回调里 yield()
+        Update.runAsync(true);
+        if (!Update.begin(total, U_FLASH)) {
+          fwUpAbort("无法写入 Flash: " + Update.getErrorString());
+          return;
+        }
+        fwUpStarted = true;
+        DEBUG_PRINTLN("[FW] 开始写入固件，共 " + String((unsigned)total) + " 字节");
+      }
+
+      if (!fwUpStarted) return;
+
+      size_t written = Update.write(data, len);
+      if (written != len) {
+        fwUpAbort("写入 Flash 出错: " + Update.getErrorString());
+        return;
+      }
+      fwUpWritten += written;
+      otaProgress = (total > 0) ? (int)(fwUpWritten * 100 / total) : 0;
+      if (otaProgress > 99) otaProgress = 99;   // 100 留给"写完校验通过"
+
+      if (index + len >= total) {
+        // 最后一块：校验并登记启动命令
+        if (!Update.end(true)) {
+          fwUpAbort("固件校验失败: " + Update.getErrorString());
+          return;
+        }
+        Update.runAsync(false);
+        fwUpDone    = true;
+        otaProgress = 100;
+      }
+    });
+
+  // ---- GET /fwstatus（文件升级进度 JSON）----
+  server.on("/fwstatus", HTTP_GET, [](AsyncWebServerRequest* request) {
+    // 错误文本里可能有引号/反斜杠，转义后再拼进 JSON
+    String err = fwUpError;
+    err.replace("\\", "/");
+    err.replace("\"", "'");
+    String j = String("{\"started\":") + (fwUpStarted ? "true" : "false")
+             + ",\"done\":"     + (fwUpDone    ? "true" : "false")
+             + ",\"failed\":"   + (fwUpFailed  ? "true" : "false")
+             + ",\"written\":"  + (unsigned long)fwUpWritten
+             + ",\"error\":\""  + err + "\"}";
+    request->send(200, "application/json", j);
   });
 
   // ---- GET /favicon.ico（网页图标，内联 SVG）----
