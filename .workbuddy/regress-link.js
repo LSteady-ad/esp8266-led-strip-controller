@@ -224,7 +224,7 @@ ctx.collectLinkTarget();
 assert.strictEqual(ctx.linkTargets[0].enabled, false, '默认应收集到 enabled=false');
 console.log('10) 分开关默认关 OK');
 
-// ---------- 加载时"一闪"修复：排版前藏起来，排版完再显示 + 提前 reveal + 重启入场动画 ----------
+// ---------- 加载时"一闪"修复：排版前藏起来，排版完再显示 + 提前 reveal + 逐张飞入 ----------
 assert.ok(/\.grid\{display:block!important;position:relative;visibility:hidden\}/.test(html),
           '排版前 .grid 应隐藏（否则先画出一横排 + 横向滚动条）');
 assert.ok(!html.includes('.grid>section.p{position:absolute'),
@@ -235,8 +235,16 @@ assert.ok(/@keyframes up_sk0\{from\{opacity:0;translate:0 22px\}\}/.test(html),
           '皮肤入场动画要保留位移（用独立 translate 属性）');
 assert.ok(/layout\(false\);\s*\n\s*grid\.style\.visibility='visible'/.test(html),
           '必须在排版完成之后才显示 grid');
-assert.ok(/_ps=grid\.querySelectorAll\('section\.p'\)[\s\S]{0,200}?style\.animation='none'/.test(html),
-          '显示时要重启卡片入场动画（否则在隐藏期间就播完了，用户看不到）');
+assert.ok(/_ps=grid\.querySelectorAll\('section\.p'\)/.test(html) && /IntersectionObserver/.test(html),
+          '要逐张飞入：靠 IntersectionObserver 在卡片进视口时才触发');
+assert.ok(/\.grid>section\.p\{opacity:0\}/.test(html), '卡片默认应藏起来（opacity:0），否则会一次性全弹出来');
+assert.ok(/\.grid>section\.p\.fly\{opacity:1;animation:flyTL/.test(html), '.fly 触发的应该是从左上角飞入的动画');
+assert.ok(/@keyframes flyTL\{from\{opacity:0;translate:-56px -40px\}\}/.test(html), '桌面端要从左上角飞入');
+assert.ok(/@media\(max-width:520px\)\{\.grid>section\.p\.fly\{animation-name:flyL\}\}/.test(html),
+          '手机端要换成"从左边飞入"');
+assert.ok(/@keyframes flyL\{from\{opacity:0;translate:-72px 0\}\}/.test(html), '手机端 keyframes 应是纯横向位移');
+assert.strictEqual((html.match(/\.msd \.p:not\(\.fly\)\{animation:none!important\}/g) || []).length, 6,
+          '1 秒后的 .msd 兜底不能把已经触发的 .fly 动画也掐掉');
 const iSkin = html.indexOf('/* ── 皮肤切换 ── */');
 const iMason = html.indexOf('平滑瀑布流');
 const iMain = html.indexOf('设备给的是');
