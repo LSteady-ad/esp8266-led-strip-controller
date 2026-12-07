@@ -382,8 +382,93 @@ static const int OTA_FLAGS_EEPROM_ADDR = MQTT_SERVER_EEPROM_ADDR + sizeof(MqttSe
 #define OTA_FLAGS_TOTAL    164
 #define OTA_AUTO_INTERVAL_DEFAULT 240
 
-/** EEPROM 总大小（WiFi配置 + 灯珠 + 反向 + 断电计数 + MQTT配置 + WiFi列表 + MQTT服务器） */
-#define EEPROM_SIZE (sizeof(WiFiConfig) + sizeof(uint16_t) + 1 + 1 + sizeof(MqttConfig) + sizeof(WiFiList) + sizeof(MqttServerConfig) + OTA_FLAGS_TOTAL)
+// ============================================================
+// 联控（跨灯联动）配置
+//
+// 一块灯带变化后，按配置把"变化"转发给最多 5 个目标灯。
+// 三种触发源（HTTP / MQTT / 红外）可分别勾选；每个目标灯可单独勾选
+// 要转发哪些控制类型（模式/颜色/亮度/速度/定时/色标与底色/灯珠数/外设开关）。
+//
+// 防环：转发出去的请求都带 linkfrom=1，收到带 linkfrom 的请求一律不再转发，
+// 因此两台灯互配对方也不会无限循环（单跳，不级联）。
+// ============================================================
+
+/** 联控最多支持的目标灯数量（需求：最多 5 个） */
+#define LINK_MAX_TARGETS 5
+
+/** 联控配置区魔数（'LKN1'）。空白 Flash 读出 0xFFFFFFFF → 判为未初始化 → 写默认值 */
+#define LINK_CONFIG_MAGIC 0x4C4B4E31UL
+
+/** 触发源位掩码（/control?linktrigger= 用同一套数值） */
+#define LINK_TRIG_HTTP 0x01  ///< HTTP：网页 / APP / 第三方接口发来的控制
+#define LINK_TRIG_MQTT 0x02  ///< MQTT：巴法云下发的指令
+#define LINK_TRIG_IR   0x04  ///< 红外：遥控器按键
+#define LINK_TRIG_ALL  (LINK_TRIG_HTTP | LINK_TRIG_MQTT | LINK_TRIG_IR)
+
+/** 转发类型位掩码（每个目标灯各存一份，/control?linktypesN= 用同一套数值） */
+#define LINK_TYPE_MODE       0x01  ///< 模式
+#define LINK_TYPE_COLOR      0x02  ///< 颜色
+#define LINK_TYPE_BRIGHTNESS 0x04  ///< 亮度（内部 1~255 → 转发时换算成 0~100%）
+#define LINK_TYPE_SPEED      0x08  ///< 速度
+#define LINK_TYPE_TIMER      0x10  ///< 定时关闭
+#define LINK_TYPE_MUSIC      0x20  ///< 音乐色标 + 底色
+#define LINK_TYPE_LEDCOUNT   0x40  ///< 灯珠数量（已不参与同步，见 LINK_TYPE_UI_MASK）
+#define LINK_TYPE_PERIPH     0x80  ///< 外设开关（DHT11 / 红外接收 / 巴法云；已不参与同步）
+#define LINK_TYPE_ALL        0xFF
+
+/**
+ * 真正参与同步的类型 = 网页「转发哪些控制」里那 6 项（屏幕上看得见的内容）。
+ * 灯珠数量、外设开关是每台灯自己的设置，不该被同步，所以在入口处一律屏蔽，
+ * 不管 EEPROM 里存的是旧数据还是网页送来的旧掩码，都进不了转发队列。
+ */
+#define LINK_TYPE_UI_MASK (LINK_TYPE_MODE | LINK_TYPE_COLOR | LINK_TYPE_BRIGHTNESS | \
+                           LINK_TYPE_SPEED | LINK_TYPE_TIMER | LINK_TYPE_MUSIC)
+
+/** 转发时机 */
+#define LINK_TIMING_NOW  0  ///< 立即转发
+#define LINK_TIMING_WAIT 1  ///< 单色渐入动画播完再转发（其他模式没有动画，仍立即转发）
+
+/** 单个目标灯：IP + 要转发的类型掩码 + 执行开关 */
+struct LinkTarget {
+  char    ip[16];      ///< 目标灯 IP（点分十进制，最长 15 字节）；空字符串 = 未配置
+  uint8_t types;       ///< 转发类型掩码（LINK_TYPE_* 的组合）
+  /**
+   * 分开关：这一位目标灯执不执行同步。**0 = 关（默认），1 = 开**。
+   * 复用原来的保留字节 —— 旧固件存的恒 0，正好落在"默认全关"上，
+   * 所以升级不用迁移数据：刷完所有分开关天然是关的，要同步得自己打开。
+   */
+  uint8_t enabled;
+};
+
+/**
+ * @brief 联控配置（存储在 EEPROM 独立区域，追加在 OTA 标志区之后）。
+ *
+ * 4（magic）+ 4（三个开关字节 + 保留）+ 5×18（目标）= 98 字节，
+ * 末尾再补 2 字节显式填充凑成 4 的整数倍 —— 显式写出来（而不是靠编译器隐式补）
+ * 才能保证 memcmp 落盘回读校验比的是真的数据，不是随机填充字节。
+ */
+struct LinkConfig {
+  uint32_t   magic;    ///< 固定为 LINK_CONFIG_MAGIC，标记本区域已初始化
+  uint8_t    enabled;  ///< 联控总开关
+  uint8_t    timing;   ///< 转发时机：LINK_TIMING_NOW / LINK_TIMING_WAIT
+  uint8_t    trigger;  ///< 触发源掩码（LINK_TRIG_* 的组合）
+  uint8_t    reserved; ///< 保留（恒为 0）
+  LinkTarget targets[LINK_MAX_TARGETS]; ///< 目标灯列表（ip 为空 = 该位未使用）
+  uint8_t    pad[2];   ///< 显式填充（恒为 0），让结构体大小为 4 的整数倍
+};
+
+/** 联控配置在 EEPROM 中的存储地址（追加在 OTA 标志区之后，旧地址全部不动） */
+static const int LINK_CONFIG_EEPROM_ADDR = OTA_FLAGS_EEPROM_ADDR + OTA_FLAGS_TOTAL;
+
+/** EEPROM 总大小（WiFi配置 + 灯珠 + 反向 + 断电计数 + MQTT配置 + WiFi列表 + MQTT服务器 + OTA + 联控） */
+#define EEPROM_SIZE (sizeof(WiFiConfig) + sizeof(uint16_t) + 1 + 1 + sizeof(MqttConfig) + sizeof(WiFiList) + sizeof(MqttServerConfig) + OTA_FLAGS_TOTAL + sizeof(LinkConfig))
+
+// 联控转发队列深度：等待动画结束的那一条 + 动画期间连续再来的几条。
+// 队列满时会把最早的一条立刻同步发掉再放新的 —— 旧请求一条都不丢（代价是一次短暂阻塞）。
+#define LINK_QUEUE_LEN 4
+
+/** 转发时连接目标灯的 TCP 超时（毫秒）。灯在局域网里，短一点免得拖慢灯效 */
+#define LINK_CONNECT_TIMEOUT_MS 500
 
 // ============================================================
 // 调试串口开关
@@ -513,6 +598,9 @@ extern uint8_t       wifiFailCount[MAX_WIFI_NETS]; ///< 每条网络"连续连�
 // --- Web 服务器 ---
 extern AsyncWebServer server; ///< 异步 HTTP 服务器（端口 80）
 
+// --- 联控（跨灯联动，实现见 link.ino）---
+extern LinkConfig linkConfig;         ///< 联控配置（从 EEPROM 加载）
+
 // --- SSE 状态推送 ---
 /** 状态版本号：每次状态发生变化时 +1，供 SSE 推送检测使用 */
 extern volatile uint32_t stateVersion;
@@ -560,6 +648,18 @@ void loadMqttServerConfig(); ///< 从 EEPROM 加载 MQTT 服务器地址/端口�
 bool saveMqttServerConfig(); ///< 将 MQTT 服务器地址/端口写入 EEPROM 并回读校验
 void loadPeriphFlags();  ///< 加载外设/OTA自动升级开关（未初始化时写默认值）
 bool savePeriphFlags();  ///< 将外设/OTA自动升级开关写入 EEPROM 并回读校验
+void loadLinkConfig();   ///< 加载联控配置（未初始化时写默认值）
+bool saveLinkConfig();   ///< 将联控配置写入 EEPROM 并回读校验
+void linkTick();         ///< 联控轮询：动画结束后发出等待中的转发（loop 调用）
+void linkTrigger(int source, uint8_t types); ///< 本灯状态变化 → 按配置转发
+void linkSetAnimAnchor(uint32_t startMs, uint32_t durMs); ///< 记录单色渐入动画起止时刻
+void linkCancelAnimAnchor();      ///< 清掉动画等待基准（新动画开始 / 关动画时）
+uint8_t linkBrightnessPercent();  ///< 内部亮度 1~255 → 0~100%
+void linkDeleteAllPending();      ///< 清空待转发队列
+void linkQueueHttp(uint8_t types);///< 登记"HTTP 触发了一次变化"（在 loop 里真正转发，跨任务安全）
+void linkQueueStop();             ///< 登记"清空待发队列"（关联控总开关时用）
+void linkQueueIrInject(uint32_t code);       ///< 登记"注入一条红外码"（loop 里执行）
+void linkQueueMsgInject(const char* msg);    ///< 登记"注入一条 MQTT 消息原文"（loop 里执行）
 void periphTick();       ///< 外设轮询（loop 里调用：DHT11 每 2 秒读一次）
 void otaAutoTick();           ///< 定时自动检查升级：间隔到点调巴法云 API，有新版本直接刷入
 void otaCheckRequest();       ///< 网页"立即检查并升级"：登记请求（loop 里执行）

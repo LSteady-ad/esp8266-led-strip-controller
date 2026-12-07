@@ -953,15 +953,30 @@ void callback(char* topic, byte* payload, unsigned int length) {
       currentMode = "solid";
       modelbianhua = true;
     }
+    linkTrigger(LINK_TRIG_MQTT, LINK_TYPE_MODE);   // 联控：MQTT 触发源
   } else if (Mqtt_Buff == "off") {
     if (currentMode != "off") {
       currentMode = "off";
       modelbianhua = true;
     }
+    linkTrigger(LINK_TRIG_MQTT, LINK_TYPE_MODE);
   } else if (Mqtt_Buff.indexOf("get") != -1) {
+    // 查询类指令不改变状态，不触发联控转发
     getsend(Mqtt_Buff);
   } else {
+    // "模式#亮度#颜色#速度"：按实际给了几段判断改动了哪些类型。
+    // 格式固定为 模式名 # 亮度 # 颜色 # 速度，所以 # 的个数直接决定后面有几段数字。
+    uint8_t mqttTypes = 0;
+    int     hashCount = 0;
+    for (unsigned int i = 0; i < Mqtt_Buff.length(); i++) {
+      if (Mqtt_Buff[i] == '#') hashCount++;
+    }
+    if (hashCount >= 1) mqttTypes |= (LINK_TYPE_MODE | LINK_TYPE_BRIGHTNESS);
+    if (hashCount >= 2) mqttTypes |= LINK_TYPE_COLOR;
+    if (hashCount >= 3) mqttTypes |= LINK_TYPE_SPEED;
+
     extractStringParts(Mqtt_Buff);
+    if (mqttTypes) linkTrigger(LINK_TRIG_MQTT, mqttTypes);
   }
 
   // MQTT 改变状态后，通知网页刷新
@@ -1285,10 +1300,87 @@ void setupWebServer() {
   // ---- GET /control（主控制接口）----
   server.on("/control", HTTP_GET, [](AsyncWebServerRequest* request) {
 
+    // ============================================================
+    // 联控（跨灯联动）
+    //
+    // linkFrom   : 本请求是不是别的灯转发过来的（带 linkfrom=1）
+    //              是 → 只执行、绝不再转发，否则两台灯互配会无限循环把彼此打死。
+    // linkChanged: 本次请求真正改动了哪些类型（LINK_TYPE_* 位），
+    //              处理完统一交给 linkTrigger() 去转发。
+    // ============================================================
+    const bool    linkFrom    = request->hasParam("linkfrom");
+    uint8_t       linkChanged = 0;
+
+    // ---- 保存联控配置（网页「🔗 联控」面板自动保存，改完即存，没有保存按钮）----
+    // linkenabled=0|1  linktiming=0|1  linktrigger=掩码
+    // linkip0..4=IP    linktypes0..4=掩码（只认 6 类，其余位直接屏蔽）
+    // linkon0..4=0|1   每个目标灯自己的分开关（1=执行该目标的同步）
+    if (request->hasParam("linkenabled") || request->hasParam("linktiming")
+        || request->hasParam("linktrigger")
+        || request->hasParam("linkip0") || request->hasParam("linktypes0")
+        || request->hasParam("linkon0")) {
+
+      if (request->hasParam("linkenabled")) {
+        linkConfig.enabled = (request->getParam("linkenabled")->value().toInt() != 0) ? 1 : 0;
+      }
+      if (request->hasParam("linktiming")) {
+        linkConfig.timing = (request->getParam("linktiming")->value().toInt() != 0)
+                            ? LINK_TIMING_WAIT : LINK_TIMING_NOW;
+      }
+      if (request->hasParam("linktrigger")) {
+        linkConfig.trigger = (uint8_t)(request->getParam("linktrigger")->value().toInt() & LINK_TRIG_ALL);
+      }
+
+      for (uint8_t i = 0; i < LINK_MAX_TARGETS; i++) {
+        String kIp = "linkip"    + String(i);
+        String kTy = "linktypes" + String(i);
+        String kOn = "linkon"    + String(i);
+        if (request->hasParam(kIp)) {
+          String ip = request->getParam(kIp)->value();
+          ip.trim();
+          strncpy(linkConfig.targets[i].ip, ip.c_str(), sizeof(linkConfig.targets[i].ip) - 1);
+          linkConfig.targets[i].ip[sizeof(linkConfig.targets[i].ip) - 1] = '\0';
+        }
+        if (request->hasParam(kTy)) {
+          // 只认网页上那 6 类；灯珠数/外设开关是各灯自己的设置，存了也不生效
+          linkConfig.targets[i].types =
+              (uint8_t)(request->getParam(kTy)->value().toInt() & LINK_TYPE_UI_MASK);
+        }
+        if (request->hasParam(kOn)) {
+          linkConfig.targets[i].enabled =
+              (request->getParam(kOn)->value().toInt() != 0) ? 1 : 0;
+        }
+      }
+
+      // 关掉总开关时，把还没发出去的排队转发一并作废（避免"关了还在发"）。
+      // 队列由 loop 维护，这里只登记，不直接动。
+      if (!linkConfig.enabled) linkQueueStop();
+      if (saveLinkConfig()) {
+        notifyStateChanged();
+        request->send(200, "text/plain", "联控配置已保存");
+      } else {
+        request->send(500, "text/plain", "保存失败（EEPROM 校验不通过）");
+      }
+      return;
+    }
+
+    /**
+     * @brief 把本次请求累积的"变化类型"登记待转发（带 linkfrom 的请求不转发）。
+     *
+     * 真正的转发动作交给 loop() 里的 linkTick() 做 —— 这里是 AsyncTCP 任务，
+     * 阻塞的网络操作会拖住正在返回的 HTTP 响应。
+     */
+    auto linkFlush = [&]() {
+      if (linkFrom || linkChanged == 0) return;
+      linkQueueHttp(linkChanged);
+      linkChanged = 0;
+    };
+
     // 处理模式切换
     if (request->hasParam("mode")) {
       String newMode = request->getParam("mode")->value();
       DEBUG_PRINTLN("模式设置为: " + newMode);
+      linkChanged |= LINK_TYPE_MODE;
 
       if (newMode == "battery") {
         // 手动切换电量模式
@@ -1346,6 +1438,8 @@ void setupWebServer() {
       }
       currentMode = "single";
       fanxiang(reverseDisplay, leds, num_leds);
+      linkChanged |= LINK_TYPE_MODE;   // 单控本质上是"模式+颜色"一起变了
+      linkChanged |= LINK_TYPE_COLOR;
       DEBUG_PRINTF("单控模式: 设置灯珠 %d-%d 为指定颜色\n", start + 1, end + 1);
     }
 
@@ -1355,6 +1449,7 @@ void setupWebServer() {
       DEBUG_PRINTLN("颜色设置为: " + colorStr);
 
       if (colorStr.length() > 0) {
+        if (colorStr.startsWith("#")) colorStr = colorStr.substring(1);   // 网页取色器带 '#'
         CRGB newColor = hexToCRGB(colorStr);
 
         if (currentMode == "solid") {
@@ -1367,6 +1462,7 @@ void setupWebServer() {
           // 其他模式下只更新颜色值，不触发动画
           solidColor = newColor;
         }
+        linkChanged |= LINK_TYPE_COLOR;
       }
     }
 
@@ -1441,6 +1537,7 @@ void setupWebServer() {
 
       DEBUG_PRINT("音乐模式色标: ");
       DEBUG_PRINTLN(musicRampCustom ? "自定义" : "默认");
+      linkChanged |= LINK_TYPE_MUSIC;
     }
 
     // 处理音乐模式底色（music 效果整条灯带垫的一层暗色，避免音量低时全黑）
@@ -1462,6 +1559,7 @@ void setupWebServer() {
         return;
       }
       musicBaseColor = hexToCRGB(mb);
+      linkChanged |= LINK_TYPE_MUSIC;
     }
 
     // 处理亮度参数（0-100 → 1-255）
@@ -1472,6 +1570,7 @@ void setupWebServer() {
       DEBUG_PRINT("亮度设置为: ");
       DEBUG_PRINTLN(brightness);
       fanxiang(reverseDisplay, leds, num_leds);
+      linkChanged |= LINK_TYPE_BRIGHTNESS;
     }
 
     // 处理速度参数（1-100）
@@ -1479,6 +1578,7 @@ void setupWebServer() {
       effectSpeed = request->getParam("speed")->value().toInt();
       DEBUG_PRINT("速度设置为: ");
       DEBUG_PRINTLN(effectSpeed);
+      linkChanged |= LINK_TYPE_SPEED;
     }
 
     // 处理定时关闭参数（秒）
@@ -1494,6 +1594,7 @@ void setupWebServer() {
         timerActive = false;
         DEBUG_PRINTLN("定时关闭已取消");
       }
+      linkChanged |= LINK_TYPE_TIMER;
     }
 
     // 处理灯珠数量参数（1-200），保存到 EEPROM 并重新初始化灯带
@@ -1519,8 +1620,12 @@ void setupWebServer() {
 
         DEBUG_PRINT("灯珠数量设置为: ");
         DEBUG_PRINTLN(num_leds);
+        // 灯珠数是本灯自己的设置，不参与联控同步 → 不登记 linkChanged，
+        // 但这个分支处理完就 return，其它变化仍要在 return 前冲掉
+        linkFlush();
         request->send(200, "text/plain", "灯珠数量已更新为: " + String(num_leds));
       } else {
+        linkFlush();   // 参数非法也把本次其它变化处理掉
         request->send(400, "text/plain", "无效的灯珠数量");
       }
       return;  // ledcount 处理完即返回，避免继续发送 "OK"
@@ -1709,12 +1814,16 @@ void setupWebServer() {
       dhtEnabled = (request->getParam("dhtenable")->value().toInt() != 0);
       savePeriphFlags();
       DEBUG_PRINTLN("[外设] DHT11: " + String(dhtEnabled ? "开" : "关"));
+      // 外设开关是本灯自己的设置，不参与联控同步；
+      // 本分支处理完就 return，本次请求里的其它变化仍要在 return 前冲掉
+      linkFlush();
       request->send(200, "text/plain", dhtEnabled ? "DHT11 已开启（接 D5/GPIO14）" : "DHT11 已关闭");
       return;
     }
     if (request->hasParam("irenable")) {
       irEnabled = (request->getParam("irenable")->value().toInt() != 0);
       savePeriphFlags();
+      linkFlush();   // 外设开关不参与联控同步，但 return 前仍要把其它变化冲掉
       request->send(200, "text/plain", irEnabled ? "红外接收已开启（接 D2/GPIO4）" : "红外接收已关闭");
       return;
     }
@@ -1795,6 +1904,9 @@ void setupWebServer() {
           mqttReconnectNow = true;
         }
         notifyStateChanged();
+        // 巴法云开关状态可能变了（凭据为空时会自动关）——
+        // 外设开关是本灯自己的设置，不参与联控同步，这里只冲掉其它变化
+        linkFlush();
         if (autoDisabled) {
           request->send(200, "text/plain", "配置已保存（内容为空），巴法云开关已自动关闭");
         } else {
@@ -1825,11 +1937,14 @@ void setupWebServer() {
       if (want) {
         mqttReconnectNow = true;   // 请求 loop 立即建立连接
         notifyStateChanged();
+        // 本分支处理完就 return；外设开关不参与联控同步，其它变化要在 return 前冲掉
+        linkFlush();
         request->send(200, "text/plain", "巴法云已开启（连接状态见上方「云平台连接」）");
       } else {
         // 关闭：立即断开已有连接，此后不再执行任何巴法云功能
         if (client.connected()) client.disconnect();
         notifyStateChanged();
+        linkFlush();
         request->send(200, "text/plain", "巴法云已关闭");
       }
       return;
@@ -1845,6 +1960,9 @@ void setupWebServer() {
 
     // 所有状态变更操作完成后，通知 SSE 客户端刷新
     notifyStateChanged();
+
+    // 联控：把本次请求改动的类型转发给目标灯（带 linkfrom 的请求自动跳过）
+    linkFlush();
 
     // 根据本次请求携带的参数，返回具体的结果文案（而非笼统的 "OK"），
     // 这样发送端的状态栏能显示「亮度已调整为 50%」这类明确反馈。
@@ -1979,6 +2097,49 @@ void setupWebServer() {
     request->send(200, "application/json", json);
   });
 
+  // ---- GET /link（联控注入接口）----
+  //
+  // 用 HTTP 直接"喂"一条红外码 / 一条 MQTT 消息原文，设备表现得像真的通过
+  // 红外接收头 / 巴法云收到了这条指令一样（走完整遥控逻辑）。
+  //
+  // ⚠ 这个接口【不受】本灯「红外接收开关」「巴法云 MQTT 开关」影响：
+  //    开关关着也能用 —— 它就是给"本机没接红外头 / 没开云"的设备做联控注入的。
+  //
+  //   GET /link?ir=16712445            注入红外码（十进制，等同于按了这颗键）
+  //   GET /link?msg=on                 注入 MQTT 消息原文
+  //                                    （on / off / get ... / 模式#亮度#颜色#速度）
+  //
+  // 两个参数互斥；都给或都不给返回 400。
+  server.on("/link", HTTP_GET, [](AsyncWebServerRequest* request) {
+    bool hasIr  = request->hasParam("ir");
+    bool hasMsg = request->hasParam("msg");
+
+    if (hasIr == hasMsg) {   // 同时给 / 都不给
+      request->send(400, "text/plain",
+                    "用法: /link?ir=红外码(十进制) 或 /link?msg=MQTT消息原文（两个参数只能给一个）");
+      return;
+    }
+
+    if (hasIr) {
+      String irStr = request->getParam("ir")->value();
+      irStr.trim();
+      uint32_t code = (uint32_t)strtoul(irStr.c_str(), NULL, 10);
+      DEBUG_PRINT("[联控注入] 红外码: ");
+      DEBUG_PRINTLN(code);
+      // hongwai() 内部有 delay 闪烁，不能在 HTTP 回调里跑 —— 登记，loop 里执行
+      linkQueueIrInject(code);
+    } else {
+      String msg = request->getParam("msg")->value();
+      DEBUG_PRINT("[联控注入] MQTT: ");
+      DEBUG_PRINTLN(msg);
+      // 复用 MQTT 的真实处理路径：把消息内容当作刚收到的一条巴法云指令。
+      // callback() 里除了改状态，还会记录"上一次接收内容"，网页能看到这条注入。
+      linkQueueMsgInject(msg.c_str());
+    }
+
+    request->send(200, "text/plain", "OK");
+  });
+
   // ---- GET /state（状态查询接口）----
   server.on("/state", HTTP_GET, [](AsyncWebServerRequest* request) {
     // ArduinoJson 7.x：StaticJsonDocument 已废弃且忽略容量参数（内部走堆分配），
@@ -2109,6 +2270,23 @@ void setupWebServer() {
     doc["apIpAddress"] = (WiFi.getMode() & WIFI_AP)
       ? WiFi.softAPIP().toString()
       : String("未开启");
+
+    // ---- 联控（跨灯联动）配置，供网页「🔗 联控」面板回填 ----
+    // linkTargets 固定下发 LINK_MAX_TARGETS 个，IP 为空也照发，
+    // 网页可以按序号逐个显示/编辑（当前序号执行开关用得上）。
+    doc["linkEnabled"] = (linkConfig.enabled != 0);
+    doc["linkTiming"]  = linkConfig.timing;
+    doc["linkTrigger"] = linkConfig.trigger;
+    doc["linkMax"]     = LINK_MAX_TARGETS;
+    {
+      JsonArray la = doc["linkTargets"].to<JsonArray>();
+      for (uint8_t i = 0; i < LINK_MAX_TARGETS; i++) {
+        JsonObject o = la.add<JsonObject>();
+        o["ip"]      = linkConfig.targets[i].ip;
+        o["types"]   = linkConfig.targets[i].types;
+        o["enabled"] = (linkConfig.targets[i].enabled != 0);   // 分开关：这一位执不执行
+      }
+    }
 
     String response;
     serializeJson(doc, response);

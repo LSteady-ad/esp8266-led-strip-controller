@@ -62,6 +62,10 @@ void hongwai(uint32_t aa) {
   uint32_t lastjilu = last;
   bool biaoji = true;  // true=短按新按键, false=长按重复
 
+  // 本次按键真正改动了哪些类型（LINK_TYPE_* 位），最后统一交给联控转发。
+  // 默认置 0：长按重复码、无效码都不会触发转发（避免按住不放刷屏）。
+  uint8_t changed = 0;
+
   if (aa == 4294967295U) {
     aa = last;
     biaoji = false;
@@ -86,6 +90,7 @@ void hongwai(uint32_t aa) {
           lastmode    = currentMode;
           currentMode = "off";
         }
+        changed |= LINK_TYPE_MODE;
       }
       break;
 
@@ -93,12 +98,14 @@ void hongwai(uint32_t aa) {
       resetEffectState();
       currentMode = "solid";
       applySolidColor(CRGB::White, true);
+      changed |= LINK_TYPE_MODE | LINK_TYPE_COLOR;
       break;
 
     case 16769565:  // [1/3] 暖白色单色
       resetEffectState();
       currentMode = "solid";
       applySolidColor(CRGB(255, 190, 130), true);
+      changed |= LINK_TYPE_MODE | LINK_TYPE_COLOR;
       break;
 
     // ===== 第 2 行 =====
@@ -112,6 +119,7 @@ void hongwai(uint32_t aa) {
           lastmode    = currentMode;
           currentMode = "zanting";
         }
+        changed |= LINK_TYPE_MODE;
       }
       break;
 
@@ -120,6 +128,9 @@ void hongwai(uint32_t aa) {
       if (effectSpeed < 1) {
         effectSpeed = 1;
         if (biaoji) flashFeedback(CRGB::Black, false, true);
+        // 已经到下限：这次没有真正的变化，不必再转发一遍同样的速度
+      } else {
+        changed |= LINK_TYPE_SPEED;
       }
       break;
 
@@ -128,6 +139,9 @@ void hongwai(uint32_t aa) {
       if (effectSpeed > 100) {
         effectSpeed = 100;
         if (biaoji) flashFeedback(CRGB::Black, false, true);
+        // 已经到上限：同"速度 -"分支，没有真变化就不重复转发
+      } else {
+        changed |= LINK_TYPE_SPEED;
       }
       break;
 
@@ -142,6 +156,7 @@ void hongwai(uint32_t aa) {
         flashFeedback(CRGB::Red, true, true);
         timerActive  = false;
       }
+      changed |= LINK_TYPE_TIMER;
       break;
 
     case 16754775:  // [3/2] 亮度 -（非线性步进，短按有效）
@@ -156,6 +171,7 @@ void hongwai(uint32_t aa) {
         FastLED.setBrightness(brightness);
         // 立即刷新显示，让亮度变化立即生效
         fanxiang(reverseDisplay, leds, num_leds);
+        changed |= LINK_TYPE_BRIGHTNESS;
       }
       break;
 
@@ -171,6 +187,7 @@ void hongwai(uint32_t aa) {
         FastLED.setBrightness(brightness);
         // 立即刷新显示，让亮度变化立即生效
         fanxiang(reverseDisplay, leds, num_leds);
+        changed |= LINK_TYPE_BRIGHTNESS;
       }
       break;
 
@@ -180,60 +197,75 @@ void hongwai(uint32_t aa) {
       resetEffectState();
       currentMode = "solid";
       applySolidColor(CRGB::Red, true);
+      changed |= LINK_TYPE_MODE | LINK_TYPE_COLOR;
       break;
 
     case 16750695:  // [4/2] 纯绿色
       resetEffectState();
       currentMode = "solid";
       applySolidColor(CRGB::Green, true);
+      changed |= LINK_TYPE_MODE | LINK_TYPE_COLOR;
       break;
 
     case 16756815:  // [4/3] 纯蓝色
       resetEffectState();
       currentMode = "solid";
       applySolidColor(CRGB::Blue, true);
+      changed |= LINK_TYPE_MODE | LINK_TYPE_COLOR;
       break;
 
     // ===== 第 5 行（灯效 1）=====
 
     case 16724175:  // [5/1] 彩虹流动
       currentMode = "rainbow";
+      changed |= LINK_TYPE_MODE;
       break;
 
     case 16718055:  // [5/2] 彩纸随机点亮
       currentMode = "confetti";
+      changed |= LINK_TYPE_MODE;
       break;
 
     case 16743045:  // [5/3] 随机色跳变
       currentMode = "randomjump";
+      changed |= LINK_TYPE_MODE;
       break;
 
     // ===== 第 6 行（灯效 2）=====
 
     case 16716015:  // [6/1] 蹦迪闪光
       currentMode = "disco";
+      changed |= LINK_TYPE_MODE;
       break;
 
     case 16726215:  // [6/2] 剧院追逐
       currentMode = "theater";
+      changed |= LINK_TYPE_MODE;
       break;
 
     case 16734885:  // [6/3] 呼吸灯
       currentMode = "breathing";
+      changed |= LINK_TYPE_MODE;
       break;
 
     // ===== 第 7 行（灯效 3）=====
 
     case 16728765:  // [7/1] 极光
       currentMode = "aurora";
+      changed |= LINK_TYPE_MODE;
       break;
 
     case 16730805:  // [7/2] 心跳脉冲
       currentMode = "heartbeat";
+      changed |= LINK_TYPE_MODE;
       break;
 
     case 16732845:  // [7/3] 星光闪烁
       currentMode = "sparkle";
+      changed |= LINK_TYPE_MODE;
       break;
   }
+
+  // 联控：红外触发源（长按重复码不算"新指令"，不转发）
+  if (biaoji && changed) linkTrigger(LINK_TRIG_IR, changed);
 }
