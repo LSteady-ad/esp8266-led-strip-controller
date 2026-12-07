@@ -53,7 +53,10 @@ console.log('2) 自动保存 + 分开关 + 6 类勾选 OK');
 
 // ---------- JS 片段 ----------
 const blocks = html.match(/<script>([\s\S]*?)<\/script>/g);
-const script = blocks[1].replace(/^<script>/, '').replace(/<\/script>$/, '');
+// 主脚本块的位置会随排版调整而变（皮肤/瀑布流已挪到它前面），按内容认块
+const mainIdx = blocks.findIndex(b => b.indexOf('var LINK_TRIG_HTTP=1') > -1);
+assert.ok(mainIdx > -1, '找不到主脚本块');
+const script = blocks[mainIdx].replace(/^<script>/, '').replace(/<\/script>$/, '');
 const start = script.indexOf('var LINK_TRIG_HTTP=1');
 const end = script.indexOf('function fetchCurrentState(){');
 assert.ok(start > 0 && end > start, '找不到联控 JS 片段');
@@ -221,16 +224,25 @@ ctx.collectLinkTarget();
 assert.strictEqual(ctx.linkTargets[0].enabled, false, '默认应收集到 enabled=false');
 console.log('10) 分开关默认关 OK');
 
-// ---------- 加载时"一闪"修复：排版前隐藏，排版完再显示 ----------
+// ---------- 加载时"一闪"修复：排版前藏起来，排版完再显示 + 提前 reveal + 重启入场动画 ----------
 assert.ok(/\.grid\{display:block!important;position:relative;visibility:hidden\}/.test(html),
           '排版前 .grid 应隐藏（否则先画出一横排 + 横向滚动条）');
-assert.ok(html.includes('.grid>section.p{position:absolute!important'),
-          '排版前卡片应绝对定位钉在左上角');
+assert.ok(!html.includes('.grid>section.p{position:absolute'),
+          '排版前卡片不能钉在左上角，要按普通文档流竖着排');
 assert.ok(!/@keyframes up_sk\d\{from\{opacity:0;transform:/.test(html),
           '入场动画不能再带动 transform（会覆盖瀑布流定位，卡片会堆到左上角）');
+assert.ok(/@keyframes up_sk0\{from\{opacity:0;translate:0 22px\}\}/.test(html),
+          '皮肤入场动画要保留位移（用独立 translate 属性）');
 assert.ok(/layout\(false\);\s*\n\s*grid\.style\.visibility='visible'/.test(html),
           '必须在排版完成之后才显示 grid');
-console.log('11) 加载一闪修复 OK');
+assert.ok(/_ps=grid\.querySelectorAll\('section\.p'\)[\s\S]{0,200}?style\.animation='none'/.test(html),
+          '显示时要重启卡片入场动画（否则在隐藏期间就播完了，用户看不到）');
+const iSkin = html.indexOf('/* ── 皮肤切换 ── */');
+const iMason = html.indexOf('平滑瀑布流');
+const iMain = html.indexOf('设备给的是');
+assert.ok(iSkin > -1 && iSkin < iMain, '皮肤脚本必须排在主脚本之前，否则要等整页下载完才显示');
+assert.ok(iMason > -1 && iMason < iMain, '瀑布流必须排在主脚本之前，否则空白要等整页下载完才结束');
+console.log('11) 加载一闪修复 + 提前 reveal + 入场动画 OK');
 
 console.log('\n联控网页回归测试全部通过 ✅');
 })().catch(e => { console.error(e); process.exit(1); });
